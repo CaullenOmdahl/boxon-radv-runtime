@@ -1,0 +1,21 @@
+# Build artifacts & intermediate objects
+/build/
+*.o
+*.a
+*.dll
+*.dll.a
+*.so
+.wraplock
+
+# Upstream / forked source checkouts (tracked separately)
+/wine-cachyos/
+/vkd3d-proton/
+/bcpack-gpu-sdk/
+
+# Local / temporary logs
+*.log
+/tmp/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

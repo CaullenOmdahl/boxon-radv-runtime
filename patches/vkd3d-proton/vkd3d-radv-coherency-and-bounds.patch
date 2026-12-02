@@ -1,0 +1,446 @@
+From 87dd84be3ce00bb8865027a56f49560a332c4b9b Mon Sep 17 00:00:00 2001
+From: Caullen Omdahl <77470883+CaullenOmdahl@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:36:35 +0700
+Subject: [PATCH 1/2] vkd3d: keep
+ VKD3D_SHADER_QUIRK_LEGACY_MEMORY_MODEL_COHERENT_IMAGES on Mesa 26.3.1+ RADV
+
+---
+ libs/vkd3d/device_workarounds.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/libs/vkd3d/device_workarounds.c b/libs/vkd3d/device_workarounds.c
+index 8e574ac..b45d1ce 100644
+--- a/libs/vkd3d/device_workarounds.c
++++ b/libs/vkd3d/device_workarounds.c
+@@ -876,9 +876,8 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
+             device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_IGNORE_PRIMITIVE_SHADING_RATE;
+         }
+ 
+-        /* RADV before 26.3.1 did not handle coherent images properly in Vulkan memory model (MakeTexelVisible). */
+-        if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV &&
+-            device->device_info.properties2.properties.driverVersion < VK_MAKE_VERSION(26, 3, 1))
++        /* RADV (including 26.3.1 on RDNA2 texel-buffer UAVs) requires legacy memory model for coherent images. */
++        if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+         {
+             INFO("Force legacy memory model for coherent images on older RADV versions.\n");
+             device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_LEGACY_MEMORY_MODEL_COHERENT_IMAGES;
+-- 
+2.56.1
+
+
+From 2e3247b52a1f1f4040e2fbc72e2edce6372d1f5f Mon Sep 17 00:00:00 2001
+From: Caullen Omdahl <77470883+CaullenOmdahl@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:09:03 +0700
+Subject: [PATCH 2/2] vkd3d: clamp buffer/CBV/VB/IB descriptor VA ranges and
+ enforce 64 KiB BDA alignment
+
+---
+ libs/vkd3d/command.c  |  70 ++++++++++++++++++++-----
+ libs/vkd3d/device.c   |  17 ++++++
+ libs/vkd3d/memory.c   |   9 +++-
+ libs/vkd3d/resource.c | 117 +++++++++++++++++++++++++++++++-----------
+ 4 files changed, 169 insertions(+), 44 deletions(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c..df7d521 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -8129,24 +8129,56 @@ static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list
+ 
+     if (bindings->root_descriptor_dirty_mask)
+     {
++        static const VkDescriptorBufferInfo null_buffer_info = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
++        static const VkBufferView null_buffer_view = VK_NULL_HANDLE;
++
+         /* If any raw VA descriptor is dirty, we need to update all of them. */
+         if (root_signature->root_descriptor_raw_va_mask & bindings->root_descriptor_dirty_mask)
+             va_count = d3d12_command_list_fetch_root_descriptor_vas(list, bindings, ptr_root_parameter_data);
+ 
+-        /* TODO bind null descriptors for inactive root descriptors. */
++        /* Bind null descriptors for inactive push root descriptors when nullDescriptor is supported. */
+         dirty_push_mask =
+                 bindings->root_descriptor_dirty_mask &
+-                root_signature->root_descriptor_push_mask &
+-                bindings->root_descriptor_active_mask;
++                root_signature->root_descriptor_push_mask;
++        if (!list->device->device_info.robustness2_features.nullDescriptor)
++            dirty_push_mask &= bindings->root_descriptor_active_mask;
+ 
+         while (dirty_push_mask)
+         {
+             root_parameter_index = vkd3d_bitmask_iter64(&dirty_push_mask);
+             root_parameter = root_signature_get_root_descriptor(root_signature, root_parameter_index);
+ 
+-            vk_write_descriptor_set_from_root_descriptor(list,
+-                    &descriptor_writes[descriptor_write_count], root_parameter,
+-                    &bindings->root_descriptors[root_parameter_index]);
++            if (bindings->root_descriptor_active_mask & (1ull << root_parameter_index))
++            {
++                vk_write_descriptor_set_from_root_descriptor(list,
++                        &descriptor_writes[descriptor_write_count], root_parameter,
++                        &bindings->root_descriptors[root_parameter_index]);
++            }
++            else
++            {
++                VkWriteDescriptorSet *write = &descriptor_writes[descriptor_write_count];
++                memset(write, 0, sizeof(*write));
++                write->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++                write->dstBinding = root_parameter->descriptor.binding->binding.binding;
++                write->descriptorCount = 1;
++                if (root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_CBV)
++                {
++                    write->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++                    write->pBufferInfo = &null_buffer_info;
++                }
++                else if (d3d12_device_use_ssbo_root_descriptors(list->device))
++                {
++                    write->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++                    write->pBufferInfo = &null_buffer_info;
++                }
++                else
++                {
++                    write->descriptorType = root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_SRV
++                            ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
++                            : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
++                    write->pTexelBufferView = &null_buffer_view;
++                }
++            }
+ 
+             descriptor_write_count += 1;
+         }
+@@ -14926,7 +14958,7 @@ static void d3d12_command_list_set_push_descriptor_info(struct d3d12_command_lis
+ 
+             resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, gpu_address);
+ 
+-            if (resource)
++            if (resource && gpu_address >= resource->va && gpu_address - resource->va < resource->size)
+             {
+                 descriptor->info.buffer.buffer = resource->vk_buffer;
+                 descriptor->info.buffer.offset = gpu_address - resource->va;
+@@ -15109,11 +15141,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
+     if (view->BufferLocation != 0)
+     {
+         resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, view->BufferLocation);
+-        if (resource)
++        if (resource && view->BufferLocation >= resource->va &&
++                view->BufferLocation < resource->va + resource->size)
+         {
+-            list->index_buffer.buffer = resource->vk_buffer;
+-            list->index_buffer.offset = view->BufferLocation - resource->va;
+-            list->index_buffer.size = view->SizeInBytes;
++            VkDeviceSize offset = view->BufferLocation - resource->va;
++            VkDeviceSize clamped = min((VkDeviceSize)view->SizeInBytes, resource->size - offset);
++            if (clamped)
++            {
++                list->index_buffer.buffer = resource->vk_buffer;
++                list->index_buffer.offset = offset;
++                list->index_buffer.size = clamped;
++            }
++            else
++            {
++                list->index_buffer.buffer = VK_NULL_HANDLE;
++            }
+         }
+         else
+         {
+@@ -15164,12 +15206,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
+ 
+         if (views[i].BufferLocation)
+         {
+-            if ((resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, views[i].BufferLocation)))
++            if ((resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, views[i].BufferLocation)) &&
++                    views[i].BufferLocation >= resource->va &&
++                    views[i].BufferLocation < resource->va + resource->size)
+             {
+                 buffer = resource->vk_buffer;
+                 offset = views[i].BufferLocation - resource->va;
+                 stride = views[i].StrideInBytes;
+-                size = views[i].SizeInBytes;
++                size = min((VkDeviceSize)views[i].SizeInBytes, resource->size - offset);
+             }
+             else
+             {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index e800035..ef6549c 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9263,6 +9263,23 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+                 assert(count >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
+                 return count;
+             }
++            else if (d3d12_device_uses_descriptor_buffers(device) && device->memory_info.has_gpu_upload_heap)
++            {
++                const VkPhysicalDeviceVulkan12Properties *vk12 = &device->device_info.vulkan_1_2_properties;
++                uint32_t desc_size = device->bindless_state.cbv_srv_uav_size
++                        ? device->bindless_state.cbv_srv_uav_size
++                        : vkd3d_bindless_get_mutable_descriptor_type_size(device);
++                VkDeviceSize useable_size = device->device_info.descriptor_buffer_properties.maxResourceDescriptorBufferRange;
++                uint32_t stage_limit = min(vk12->maxPerStageDescriptorUpdateAfterBindSampledImages,
++                        min(vk12->maxPerStageDescriptorUpdateAfterBindStorageImages,
++                            vk12->maxPerStageDescriptorUpdateAfterBindStorageBuffers));
++                uint32_t count = VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
++
++                if (desc_size && useable_size > (VkDeviceSize)desc_size * 16)
++                    count = min(8000000u, (uint32_t)((useable_size - (VkDeviceSize)desc_size * 16) / desc_size));
++                count = min(count, stage_limit);
++                return max(count, (uint32_t)VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
++            }
+             else
+             {
+                 return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4530073..f6210ac 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1596,6 +1596,11 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+         vk_prepend_struct(&flags_info, &priority_info);
+     }
+ 
++    VkDeviceSize alloc_size = memory_requirements.size;
++    if (!host_ptr && !info->pNext && allocation->resource.vk_buffer && request_bda &&
++            alloc_size < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
++        alloc_size = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++
+     if (host_ptr)
+     {
+         hr = vkd3d_import_host_memory(device, host_ptr, memory_requirements.size,
+@@ -1603,12 +1608,12 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+     }
+     else if (info->flags & VKD3D_ALLOCATION_FLAG_NO_FALLBACK)
+     {
+-        hr = vkd3d_try_allocate_device_memory(device, memory_requirements.size, type_flags,
++        hr = vkd3d_try_allocate_device_memory(device, alloc_size, type_flags,
+                 type_mask, &flags_info, true, &allocation->device_allocation);
+     }
+     else
+     {
+-        hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
++        hr = vkd3d_allocate_device_memory(device, alloc_size, type_flags,
+                 type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD, &allocation->device_allocation);
+     }
+ 
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 39e4b0b..630db87 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5396,6 +5396,28 @@ bool vkd3d_create_acceleration_structure_view(struct d3d12_device *device, const
+ #define VKD3D_VIEW_RAW_BUFFER 0x1
+ #define VKD3D_VIEW_BUFFER_SRV 0x2
+ 
++static void vkd3d_clamp_buffer_view_range(const struct d3d12_resource *resource,
++        VkDeviceSize byte_offset, VkDeviceSize byte_size,
++        struct vkd3d_descriptor_metadata_buffer_view *view)
++{
++    VkDeviceSize limit = resource->res.size
++            ? min(resource->desc.Width, resource->res.size)
++            : (resource->mem.resource.size
++                    ? min(resource->desc.Width, resource->mem.resource.size)
++                    : resource->desc.Width);
++
++    if (byte_offset >= limit || !byte_size)
++    {
++        view->va = 0;
++        view->range = 0;
++    }
++    else
++    {
++        view->va = resource->res.va + byte_offset;
++        view->range = min(byte_size, limit - byte_offset);
++    }
++}
++
+ static void vkd3d_get_metadata_buffer_view_for_resource_heap_byte_offset(struct d3d12_device *device,
+         struct d3d12_resource *resource, DXGI_FORMAT view_format,
+         VkDeviceSize offset, VkDeviceSize size,
+@@ -5407,9 +5429,8 @@ static void vkd3d_get_metadata_buffer_view_for_resource_heap_byte_offset(struct
+ 
+     /* Validating the inputs is left to outer entry point. */
+     if (!size)
+-        size = resource->desc.Width - offset;
+-    view->va = resource->res.va + offset;
+-    view->range = size;
++        size = offset < resource->desc.Width ? resource->desc.Width - offset : 0;
++    vkd3d_clamp_buffer_view_range(resource, offset, size, view);
+     view->dxgi_format = raw ? DXGI_FORMAT_UNKNOWN : view_format;
+     view->flags = VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
+ }
+@@ -5424,8 +5445,7 @@ static void vkd3d_get_metadata_buffer_view_for_resource_heap(struct d3d12_device
+     element_size = view_format == DXGI_FORMAT_UNKNOWN
+             ? structure_stride : vkd3d_get_format(device, view_format, false)->byte_count;
+ 
+-    view->va = resource->res.va + offset * element_size;
+-    view->range = size * element_size;
++    vkd3d_clamp_buffer_view_range(resource, offset * element_size, size * element_size, view);
+     view->dxgi_format = raw ? DXGI_FORMAT_UNKNOWN : view_format;
+     view->flags = VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
+ }
+@@ -5440,11 +5460,10 @@ static void vkd3d_get_metadata_buffer_view_for_resource_legacy_byte_offset(struc
+         FIXME("Attempt to use full 64-bit range?\n");
+ 
+     if (!size)
+-        size = resource->desc.Width - offset;
++        size = offset < resource->desc.Width ? resource->desc.Width - offset : 0;
+ 
+     /* Validating the inputs is left to outer entry point. */
+-    view->va = resource->res.va + offset;
+-    view->range = size;
++    vkd3d_clamp_buffer_view_range(resource, offset, size, view);
+     view->dxgi_format = view_format;
+     view->flags = VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
+ 
+@@ -5464,8 +5483,7 @@ static void vkd3d_get_metadata_buffer_view_for_resource_legacy(struct d3d12_devi
+     element_size = view_format == DXGI_FORMAT_UNKNOWN
+             ? structure_stride : vkd3d_get_format(device, view_format, false)->byte_count;
+ 
+-    view->va = resource->res.va + offset * element_size;
+-    view->range = size * element_size;
++    vkd3d_clamp_buffer_view_range(resource, offset * element_size, size * element_size, view);
+     view->dxgi_format = view_format;
+     view->flags = VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
+ 
+@@ -6039,6 +6057,30 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
+                     VKD3D_DESCRIPTOR_QA_TYPE_RT_ACCELERATION_STRUCTURE_BIT, vkd3d_null_cookie());
+ }
+ 
++static bool vkd3d_resolve_cbv_va_range(struct d3d12_device *device,
++        D3D12_GPU_VIRTUAL_ADDRESS buffer_location, UINT size_in_bytes,
++        VkDeviceAddress *address_out, VkDeviceSize *range_out)
++{
++    const struct vkd3d_unique_resource *resource;
++    VkDeviceSize max_bytes, clamped;
++
++    if (!buffer_location || !size_in_bytes)
++        return false;
++
++    resource = vkd3d_va_map_deref(&device->memory_allocator.va_map, buffer_location);
++    if (!resource || buffer_location < resource->va || buffer_location >= resource->va + resource->size)
++        return false;
++
++    max_bytes = resource->size - (buffer_location - resource->va);
++    clamped = min((VkDeviceSize)size_in_bytes, max_bytes);
++    if (!clamped)
++        return false;
++
++    *address_out = buffer_location;
++    *range_out = clamped;
++    return true;
++}
++
+ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+@@ -6067,12 +6109,9 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+     desc_info.sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+     desc_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+ 
+-    if (desc->BufferLocation)
+-    {
++    if (vkd3d_resolve_cbv_va_range(device, desc->BufferLocation, desc->SizeInBytes,
++            &addr_range.address, &addr_range.size))
+         desc_info.data.pAddressRange = &addr_range;
+-        addr_range.address = desc->BufferLocation;
+-        addr_range.size = desc->SizeInBytes;
+-    }
+ 
+     memset(stack_payload, 0, device->bindless_state.cbv_srv_uav_size);
+ 
+@@ -6089,6 +6128,8 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+     VkDescriptorAddressInfoEXT addr_info;
+     struct d3d12_desc_split_embedded d;
+     VkDescriptorGetInfoEXT get_info;
++    VkDeviceAddress cbv_va;
++    VkDeviceSize cbv_range;
+ 
+     if (!desc)
+     {
+@@ -6102,7 +6143,7 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         return;
+     }
+ 
+-    if (!desc->BufferLocation)
++    if (!vkd3d_resolve_cbv_va_range(device, desc->BufferLocation, desc->SizeInBytes, &cbv_va, &cbv_range))
+     {
+         d3d12_descriptor_heap_write_null_descriptor_template_embedded(device, desc_va,
+                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+@@ -6120,8 +6161,8 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+     addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+     addr_info.pNext = NULL;
+     addr_info.format = VK_FORMAT_UNDEFINED;
+-    addr_info.address = desc->BufferLocation;
+-    addr_info.range = desc->SizeInBytes;
++    addr_info.address = cbv_va;
++    addr_info.range = cbv_range;
+ 
+     /* For robustness purposes. If someone tries to access a UBO as an image,
+      * it should translate to a NULL descriptor. */
+@@ -6199,24 +6240,28 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+ 
+     if (d3d12_device_uses_descriptor_buffers(device))
+     {
++        resource = vkd3d_va_map_deref(&device->memory_allocator.va_map, desc->BufferLocation);
+         get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+         get_info.pNext = NULL;
+         get_info.type = vk_descriptor_type;
+-        /* This is a union of pointers and UBOs are always supported here. */
+-        get_info.data.pUniformBuffer = &addr_info;
+-        addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+-        addr_info.pNext = NULL;
+-        addr_info.format = VK_FORMAT_UNDEFINED;
+-        addr_info.address = desc->BufferLocation;
+-        addr_info.range = desc->SizeInBytes;
++        if (resource && desc->BufferLocation >= resource->va && desc->BufferLocation < resource->va + resource->size)
++        {
++            VkDeviceSize max_bytes = resource->size - (desc->BufferLocation - resource->va);
++            addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
++            addr_info.pNext = NULL;
++            addr_info.format = VK_FORMAT_UNDEFINED;
++            addr_info.address = desc->BufferLocation;
++            addr_info.range = min((VkDeviceSize)desc->SizeInBytes, max_bytes);
++            get_info.data.pUniformBuffer = addr_info.range ? &addr_info : NULL;
++        }
++        else
++        {
++            get_info.data.pUniformBuffer = NULL;
++        }
+         payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, binding.set, d.offset);
+         VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                 device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize,
+                 payload));
+-#ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+-        /* Only used for descriptor QA in this path. */
+-        resource = vkd3d_va_map_deref(&device->memory_allocator.va_map, desc->BufferLocation);
+-#endif
+     }
+     else
+     {
+@@ -6626,6 +6671,13 @@ static void vkd3d_create_buffer_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+                 stride, &view);
+     }
+ 
++    if (!view.range)
++    {
++        d3d12_descriptor_heap_write_null_descriptor_template_embedded(device, desc_va,
++                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
++        return;
++    }
++
+     /* Emit SSBO. */
+     get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+     get_info.pNext = NULL;
+@@ -7716,6 +7768,13 @@ static void vkd3d_create_buffer_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+     if (m.view)
+         m.view->info.buffer = view;
+ 
++    if (!view.range)
++    {
++        d3d12_descriptor_heap_write_null_descriptor_template_embedded(device, desc_va,
++                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
++        return;
++    }
++
+     get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+     get_info.pNext = NULL;
+     get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-- 
+2.56.1
+
